@@ -4,14 +4,12 @@ const mongoose = require('mongoose');
 const auth = require('../middleware/auth');
 const whatsappService = require('../services/whatsappService');
 const Report = require('../models/Report');
-const Patient = require('../models/Patient');
 
 // @route   GET api/whatsapp/status
 // @desc    Get WhatsApp connection status and pairing QR code if available
 // @access  Public
 router.get('/status', async (req, res) => {
   try {
-    // If the server just woke up and is still initializing, wait briefly so we return an accurate state
     if (whatsappService.status === 'initializing' && whatsappService.initPromise) {
       await Promise.race([
         whatsappService.waitForReadyState(2000),
@@ -31,8 +29,8 @@ router.get('/status', async (req, res) => {
 // @access  Public
 router.get('/qr', (req, res) => {
   try {
-    const { qr, status, connected } = whatsappService.getStatus();
-    res.json({ qr, status, connected });
+    const { qr, status, connected, hasSession } = whatsappService.getStatus();
+    res.json({ qr, status, connected, hasSession });
   } catch (err) {
     console.error('Error fetching WhatsApp QR:', err);
     res.status(500).json({ message: 'Failed to fetch WhatsApp QR', error: err.message });
@@ -50,7 +48,6 @@ router.post('/send-report', auth, async (req, res) => {
     let targetFileName = fileName || 'Test_Report.pdf';
     let targetCaption = caption;
 
-    // If reportId provided, we can auto-resolve recipient details if phone was missing
     let report = null;
     if (reportId && mongoose.Types.ObjectId.isValid(reportId)) {
       report = await Report.findById(reportId).populate({
@@ -75,19 +72,16 @@ router.post('/send-report', auth, async (req, res) => {
       return res.status(400).json({ message: 'PDF document content (pdfBase64) is required' });
     }
 
-    // Default friendly caption if none provided
     if (!targetCaption) {
       const patientName = report?.patient?.name || report?.reportDisplayData?.patient?.name || 'Patient';
       targetCaption = `Dear ${patientName},\n\nYour medical diagnostic test report from *Sri Sai Durga Diagnostics* is attached herewith.\n\nThank you for choosing Sri Sai Durga Diagnostics.`;
     }
 
-    // Ensure online view link is included in caption if available
     const vLink = report?.patient?.updationLinks?.viewLink || report?.driveLinks?.viewLink || report?.driveViewLink;
     if (vLink && targetCaption && !targetCaption.includes('http')) {
       targetCaption = `${targetCaption}\n\n📄 View/Download Online:\n${vLink}`;
     }
 
-    // Send PDF document via Open-WA
     const result = await whatsappService.sendPdfDocument(
       targetPhone,
       pdfBase64,
@@ -95,31 +89,42 @@ router.post('/send-report', auth, async (req, res) => {
       targetCaption
     );
 
-    // If reportId exists, record that WhatsApp was sent
+    // Record share audit safely (never fail the HTTP response after WhatsApp already sent!)
     if (report) {
-      if (!report.sharedVia) {
-        report.sharedVia = [];
+      try {
+        if (!report.sharedVia) {
+          report.sharedVia = [];
+        }
+        report.sharedVia.push({
+          method: 'whatsapp',
+          recipientType: recipientType || 'custom',
+          recipientPhone: targetPhone,
+          sentAt: new Date(),
+          sentBy: req.user?.id || req.user?._id
+        });
+        await report.save();
+      } catch (saveErr) {
+        console.warn('[WhatsApp] Non-fatal warning saving report share log:', saveErr.message);
       }
-      report.sharedVia.push({
-        method: 'whatsapp',
-        recipientType: recipientType || 'custom',
-        recipientPhone: targetPhone,
-        sentAt: new Date(),
-        sentBy: req.user?.id
-      });
-      await report.save();
     }
 
     res.json({
       message: 'Report PDF sent successfully via WhatsApp',
       result
     });
-
   } catch (err) {
-    console.error('Error sending WhatsApp report:', err);
+    console.error('Error sending WhatsApp report:', {
+      message: err.message,
+      step: err.step,
+      data: err.data,
+      output: err.output,
+      stack: err.stack
+    });
     res.status(500).json({
       message: err.message || 'Failed to send WhatsApp message',
-      error: err.message
+      error: err.message,
+      step: err.step || 'unknown',
+      code: err.data || err.output?.statusCode || 500
     });
   }
 });

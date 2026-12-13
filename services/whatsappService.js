@@ -1,14 +1,3 @@
-const {
-  default: makeWASocket,
-  DisconnectReason,
-  Browsers,
-  fetchLatestBaileysVersion,
-  makeCacheableSignalKeyStore,
-  BufferJSON,
-  initAuthCreds,
-  proto,
-  jidNormalizedUser
-} = require('@whiskeysockets/baileys');
 const NodeCache = require('node-cache');
 const qrcode = require('qrcode');
 const pino = require('pino');
@@ -39,10 +28,18 @@ class WhatsAppService {
     this.authEpoch = 0;
     this.reconnectTimer = null;
     this.initPromise = null;
+    this._baileysPromise = null;
     this.activeKeys = null;
 
     // In-memory message store for instant E2EE retry responses
     this.messageStore = new NodeCache({ stdTTL: 604800, maxKeys: 1000, useClones: false });
+  }
+
+  async getBaileys() {
+    if (!this._baileysPromise) {
+      this._baileysPromise = import('@whiskeysockets/baileys');
+    }
+    return this._baileysPromise;
   }
 
   // Wait until MongoDB Atlas connection is ready before loading auth credentials
@@ -97,11 +94,11 @@ class WhatsAppService {
   }
 
   // Direct, atomic MongoDB-backed auth state (eliminates Render ephemeral disk races)
-  async useMongoAuthState(epoch) {
+  async useMongoAuthState(baileys, epoch) {
+    const { BufferJSON, initAuthCreds, proto } = baileys;
     const docs = await WhatsAppSession.find({}).lean();
     const memStore = new Map();
     for (const doc of docs) {
-      // Only load modern atomic keys ('creds.json' and 'k|...')
       if (doc.key === 'creds.json' || doc.key.startsWith('k|')) {
         memStore.set(doc.key, doc.data);
       }
@@ -212,6 +209,26 @@ class WhatsAppService {
           if (epoch !== this.authEpoch) return;
           await WhatsAppSession.deleteMany({ key: { $regex: /^k\|/ } });
         });
+      },
+      list: async function* (type) {
+        const prefix = `k|${type}|`;
+        for (const [k, raw] of memStore.entries()) {
+          if (k.startsWith(prefix)) {
+            const id = k.slice(prefix.length);
+            const value = parseKeyValue(type, raw);
+            if (value !== null && value !== undefined) {
+              yield [id, value];
+            }
+          }
+        }
+      },
+      listIds: async function* (type) {
+        const prefix = `k|${type}|`;
+        for (const k of memStore.keys()) {
+          if (k.startsWith(prefix)) {
+            yield k.slice(prefix.length);
+          }
+        }
       }
     };
 
@@ -254,12 +271,21 @@ class WhatsAppService {
       await this.waitForMongo(25000);
       if (myEpoch !== this.socketEpoch || myAuthEpoch !== this.authEpoch) return;
 
-      // Remove any leftover disk folder from older implementation
       if (fs.existsSync(AUTH_DIR)) {
         try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {}
       }
 
-      const { state, saveCreds, hasSession } = await this.useMongoAuthState(myAuthEpoch);
+      const baileys = await this.getBaileys();
+      const {
+        default: makeWASocket,
+        DisconnectReason,
+        Browsers,
+        fetchLatestBaileysVersion,
+        makeCacheableSignalKeyStore,
+        proto
+      } = baileys;
+
+      const { state, saveCreds, hasSession } = await this.useMongoAuthState(baileys, myAuthEpoch);
       if (myEpoch !== this.socketEpoch || myAuthEpoch !== this.authEpoch) return;
 
       this.hasSavedSession = hasSession;
@@ -277,13 +303,11 @@ class WhatsAppService {
       const sock = makeWASocket({
         version,
         logger,
-        printQRInTerminal: false,
         auth: {
           creds: state.creds,
           keys: cachedKeys
         },
         msgRetryCounterCache,
-        // Fulfills WhatsApp E2EE retry receipts using memory + MongoDB Atlas protobuf store
         getMessage: async (key) => {
           if (key?.id) {
             const memMsg = this.messageStore.get(key.id);
@@ -306,6 +330,8 @@ class WhatsAppService {
         browser: Browsers.macOS('Chrome'),
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
+        enableAutoSessionRecreation: true,
+        enableRecentMessageCache: true,
         markOnlineOnConnect: true,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000
@@ -317,7 +343,6 @@ class WhatsAppService {
       }
       this.sock = sock;
 
-      // Save credentials event (baileys internal listener mutates state.creds first)
       sock.ev.on('creds.update', async (update) => {
         if (myEpoch !== this.socketEpoch || myAuthEpoch !== this.authEpoch) return;
         if (update && typeof update === 'object' && update !== state.creds) {
@@ -329,13 +354,11 @@ class WhatsAppService {
         }
       });
 
-      // Connection lifecycle event
       sock.ev.on('connection.update', async (update) => {
         if (myEpoch !== this.socketEpoch) return;
         const { connection, lastDisconnect, qr, isNewLogin } = update;
 
         if (isNewLogin) {
-          // Pairing just succeeded; hide QR while socket restarts cleanly
           this.currentQR = null;
           this.status = 'connecting';
         }
@@ -386,8 +409,7 @@ class WhatsAppService {
               this.scheduleReconnect(800);
             }
           } else if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
-            // Another instance (e.g., newer Render deploy container) took over the session
-            console.warn('[WhatsApp] Connection replaced (440) by another instance. Staying idle to prevent conflict loop.');
+            console.warn('[WhatsApp] Connection replaced (440) by another instance. Staying idle.');
             this.cleanupSocket();
             this.status = 'disconnected';
             this.currentQR = null;
@@ -429,7 +451,6 @@ class WhatsAppService {
     }
   }
 
-  // Clear local and MongoDB auth storage atomically (prevents old session resurrection)
   async clearAuth() {
     this.authEpoch++;
     this.activeKeys = null;
@@ -452,7 +473,6 @@ class WhatsAppService {
     }
   }
 
-  // Wait briefly for QR code or connected state after disconnect/reconnect
   async waitForReadyState(timeoutMs = 5000) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
@@ -463,7 +483,6 @@ class WhatsAppService {
     }
   }
 
-  // Wait for active connection when sending a report during a wake-up/reconnect
   async waitUntilConnected(timeoutMs = 15000) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
@@ -474,7 +493,6 @@ class WhatsAppService {
     return this.status === 'connected' && Boolean(this.sock);
   }
 
-  // Disconnect & unpair device cleanly, then generate a fresh QR
   async disconnect() {
     this.clearTimers();
     const oldSock = this.sock;
@@ -497,7 +515,6 @@ class WhatsAppService {
     this.status = 'connecting';
     this.lastError = null;
 
-    // Start fresh socket & wait briefly so QR is ready immediately
     this.init(true).catch((err) => {
       console.error('[WhatsApp] Post-disconnect init error:', err.message);
     });
@@ -510,7 +527,6 @@ class WhatsAppService {
     };
   }
 
-  // Refresh QR / Reconnect session
   async reconnect() {
     if (this.status === 'connected' && this.sock) {
       return this.getStatus();
@@ -523,156 +539,162 @@ class WhatsAppService {
     return this.getStatus();
   }
 
-  // Normalize phone number to Baileys JID
-  normalizeJid(phone) {
+  async normalizeJid(phone) {
     if (!phone) throw new Error('Phone number is required');
     let clean = String(phone).replace(/\D/g, '');
     if (clean.startsWith('0')) {
       clean = clean.replace(/^0+/, '');
     }
-    // Prefix 91 for Indian 10-digit mobile numbers
     if (clean.length === 10) {
       clean = '91' + clean;
     }
     if (clean.length < 10 || clean.length > 15) {
       throw new Error(`Invalid phone number: ${phone}. Please enter a valid mobile number.`);
     }
+    const { jidNormalizedUser } = await this.getBaileys();
     return jidNormalizedUser(`${clean}@s.whatsapp.net`);
   }
 
-  // Clear cached Signal session for a specific user when a stale ratchet / bad-request occurs
   async purgeRecipientSignalSession(jid) {
     try {
       const user = jid.split('@')[0].split(':')[0];
-      const docs = await WhatsAppSession.find({ key: { $regex: new RegExp(`^k\\|session\\|${user}`) } }).lean();
+      const docs = await WhatsAppSession.find({
+        key: { $regex: new RegExp(`^k\\|(session|device-list)\\|${user}`) }
+      }).lean();
       if (docs.length > 0 && this.activeKeys) {
         const removals = {};
         for (const d of docs) {
-          const id = d.key.slice('k|session|'.length);
-          removals[id] = null;
+          const [, type, id] = d.key.split('|');
+          if (!removals[type]) removals[type] = {};
+          removals[type][id] = null;
         }
-        await this.activeKeys.set({ session: removals });
-        console.log(`[WhatsApp] Purged ${docs.length} stale signal session(s) for ${user}.`);
+        await this.activeKeys.set(removals);
+        console.log(`[WhatsApp] Purged ${docs.length} stale signal/device key(s) for ${user}.`);
       }
     } catch (e) {
       console.warn('[WhatsApp] Could not purge recipient signal session:', e.message);
     }
   }
 
-  // Send PDF document to a recipient
   async sendPdfDocument(phone, pdfBufferOrBase64, fileName = 'Report.pdf', caption = '') {
-    // If waking up or reconnecting, wait smoothly instead of prematurely failing
-    if (this.status !== 'connected' || !this.sock) {
-      if (this.status === 'disconnected' && this.hasSavedSession) {
-        this.init(true).catch(() => {});
-      }
-      if (this.initPromise) {
-        try { await this.initPromise; } catch (e) {}
-      }
-      const ready = await this.waitUntilConnected(15000);
-      if (!ready || this.status !== 'connected' || !this.sock) {
-        throw new Error('WhatsApp is not linked or still connecting. Please scan the QR code or wait a moment.');
-      }
-    }
-
-    let jid = this.normalizeJid(phone);
-
-    // Check registration on WhatsApp cleanly (do not fail if USync has a transient error)
+    let currentStep = 'waitUntilConnected';
     try {
-      const existsResult = await this.sock.onWhatsApp(jid);
-      if (Array.isArray(existsResult) && existsResult.length > 0) {
-        if (!existsResult[0]?.exists) {
-          throw new Error(`The mobile number ${phone} is not registered on WhatsApp.`);
+      if (this.status !== 'connected' || !this.sock) {
+        if (this.status === 'disconnected' && this.hasSavedSession) {
+          this.init(true).catch(() => {});
         }
-        if (existsResult[0].jid && existsResult[0].jid.endsWith('@s.whatsapp.net')) {
-          jid = jidNormalizedUser(existsResult[0].jid);
+        if (this.initPromise) {
+          try { await this.initPromise; } catch (e) {}
+        }
+        const ready = await this.waitUntilConnected(15000);
+        if (!ready || this.status !== 'connected' || !this.sock) {
+          throw new Error('WhatsApp is not linked or still connecting. Please scan the QR code or wait a moment.');
         }
       }
-    } catch (verifyErr) {
-      if (verifyErr.message.includes('not registered on WhatsApp')) {
-        throw verifyErr;
+
+      const { proto, jidNormalizedUser } = await this.getBaileys();
+      currentStep = 'normalizeJid';
+      let jid = await this.normalizeJid(phone);
+
+      currentStep = 'onWhatsApp';
+      try {
+        const existsResult = await this.sock.onWhatsApp(jid);
+        if (Array.isArray(existsResult) && existsResult.length > 0) {
+          if (!existsResult[0]?.exists) {
+            throw new Error(`The mobile number ${phone} is not registered on WhatsApp.`);
+          }
+          if (existsResult[0].jid && existsResult[0].jid.endsWith('@s.whatsapp.net')) {
+            jid = jidNormalizedUser(existsResult[0].jid);
+          }
+        }
+      } catch (verifyErr) {
+        if (verifyErr.message.includes('not registered on WhatsApp')) {
+          throw verifyErr;
+        }
+        console.warn('[WhatsApp] onWhatsApp verification warning (continuing):', verifyErr.message);
       }
-      console.warn('[WhatsApp] onWhatsApp verification warning:', verifyErr.message);
-    }
 
-    let pdfBuffer;
-    if (Buffer.isBuffer(pdfBufferOrBase64)) {
-      pdfBuffer = pdfBufferOrBase64;
-    } else if (typeof pdfBufferOrBase64 === 'string') {
-      const base64Data = pdfBufferOrBase64.replace(/^data:application\/pdf;base64,/, '');
-      pdfBuffer = Buffer.from(base64Data, 'base64');
-    } else {
-      throw new Error('Invalid PDF document data');
-    }
+      currentStep = 'preparePdfBuffer';
+      let pdfBuffer;
+      if (Buffer.isBuffer(pdfBufferOrBase64)) {
+        pdfBuffer = pdfBufferOrBase64;
+      } else if (typeof pdfBufferOrBase64 === 'string') {
+        const base64Data = pdfBufferOrBase64.replace(/^data:[^;]+;base64,/, '');
+        pdfBuffer = Buffer.from(base64Data, 'base64');
+      } else {
+        throw new Error('Invalid PDF document data');
+      }
 
-    if (!pdfBuffer || pdfBuffer.length === 0) {
-      throw new Error('PDF document is empty');
-    }
+      if (!pdfBuffer || pdfBuffer.length === 0) {
+        throw new Error('PDF document is empty');
+      }
 
-    const safeFileName = (fileName || 'Report.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const finalFileName = safeFileName.endsWith('.pdf') ? safeFileName : `${safeFileName}.pdf`;
+      const safeFileName = (fileName || 'Report.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const finalFileName = safeFileName.endsWith('.pdf') ? safeFileName : `${safeFileName}.pdf`;
 
-    console.log(`[WhatsApp] Sending PDF (${(pdfBuffer.length / 1024).toFixed(1)} KB) to ${jid}...`);
+      console.log(`[WhatsApp] Sending PDF (${(pdfBuffer.length / 1024).toFixed(1)} KB) to ${jid}...`);
 
-    const payload = {
-      document: pdfBuffer,
-      mimetype: 'application/pdf',
-      fileName: finalFileName,
-      caption: caption || 'Your medical test report from Sri Sai Durga Diagnostics.'
-    };
+      const payload = {
+        document: pdfBuffer,
+        mimetype: 'application/pdf',
+        fileName: finalFileName,
+        caption: String(caption || 'Your medical test report from Sri Sai Durga Diagnostics.')
+      };
 
-    let result;
-    try {
-      result = await this.sock.sendMessage(jid, payload);
-    } catch (sendErr) {
-      const msg = (sendErr?.message || '').toLowerCase();
-      if (msg.includes('connection closed') || msg.includes('timed out') || msg.includes('not open')) {
-        console.warn('[WhatsApp] Socket dropped mid-send, waiting for reconnect to retry...');
-        const reconnected = await this.waitUntilConnected(10000);
-        if (!reconnected || !this.sock) {
+      currentStep = 'sendMessage';
+      let result;
+      try {
+        result = await this.sock.sendMessage(jid, payload);
+      } catch (sendErr) {
+        const msg = (sendErr?.message || '').toLowerCase();
+        if (msg.includes('connection closed') || msg.includes('timed out') || msg.includes('not open')) {
+          console.warn('[WhatsApp] Socket dropped mid-send, waiting for reconnect to retry...');
+          const reconnected = await this.waitUntilConnected(10000);
+          if (!reconnected || !this.sock) throw sendErr;
+          result = await this.sock.sendMessage(jid, payload);
+        } else if (msg.includes('bad-request') || msg.includes('session')) {
+          console.warn('[WhatsApp] Session/bad-request error, purging recipient keys & retrying once...');
+          await this.purgeRecipientSignalSession(jid);
+          await delay(600);
+          result = await this.sock.sendMessage(jid, payload);
+        } else {
           throw sendErr;
         }
-        result = await this.sock.sendMessage(jid, payload);
-      } else if (msg.includes('bad-request') || msg.includes('session')) {
-        console.warn('[WhatsApp] Encountered session/bad-request error, refreshing recipient session & retrying once...');
-        await this.purgeRecipientSignalSession(jid);
-        await delay(500);
-        result = await this.sock.sendMessage(jid, payload);
-      } else {
-        throw sendErr;
       }
-    }
 
-    // Store outbound message in memory + MongoDB Atlas for E2EE retries
-    if (result?.key?.id && result?.message) {
-      this.messageStore.set(result.key.id, result.message);
-      try {
-        const rawBytes = proto.Message.encode(result.message).finish();
-        await WhatsAppMessage.findOneAndUpdate(
-          { messageId: result.key.id },
-          {
-            messageId: result.key.id,
-            remoteJid: jid,
-            messageBase64: Buffer.from(rawBytes).toString('base64'),
-            createdAt: new Date()
-          },
-          { upsert: true }
-        );
-      } catch (dbErr) {
-        console.error('[WhatsApp] Failed to persist message in MongoDB:', dbErr.message);
+      currentStep = 'persistMessage';
+      if (result?.key?.id && result?.message) {
+        this.messageStore.set(result.key.id, result.message);
+        try {
+          const rawBytes = proto.Message.encode(result.message).finish();
+          await WhatsAppMessage.findOneAndUpdate(
+            { messageId: result.key.id },
+            {
+              messageId: result.key.id,
+              remoteJid: jid,
+              messageBase64: Buffer.from(rawBytes).toString('base64'),
+              createdAt: new Date()
+            },
+            { upsert: true }
+          );
+        } catch (dbErr) {
+          console.error('[WhatsApp] Failed to persist message in MongoDB:', dbErr.message);
+        }
       }
-    }
 
-    console.log(`[WhatsApp] PDF sent successfully! Message ID: ${result?.key?.id}`);
-    return {
-      success: true,
-      messageId: result?.key?.id,
-      recipient: jid,
-      fileName: finalFileName
-    };
+      console.log(`[WhatsApp] PDF sent successfully! Message ID: ${result?.key?.id}`);
+      return {
+        success: true,
+        messageId: result?.key?.id,
+        recipient: jid,
+        fileName: finalFileName
+      };
+    } catch (err) {
+      err.step = err.step || currentStep;
+      throw err;
+    }
   }
 
-  // Get current connection status and pairing QR
   getStatus() {
     return {
       status: this.status,
@@ -681,7 +703,9 @@ class WhatsAppService {
       phone: this.connectedPhone,
       pushName: this.pushName,
       qr: this.currentQR,
-      lastError: this.lastError
+      lastError: this.lastError,
+      nodeVersion: process.version,
+      baileysVersion: '7.2.1'
     };
   }
 }
