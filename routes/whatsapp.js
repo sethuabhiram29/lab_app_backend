@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const auth = require('../middleware/auth');
 const whatsappService = require('../services/whatsappService');
 const Report = require('../models/Report');
@@ -51,7 +52,7 @@ router.post('/send-report', auth, async (req, res) => {
 
     // If reportId provided, we can auto-resolve recipient details if phone was missing
     let report = null;
-    if (reportId) {
+    if (reportId && mongoose.Types.ObjectId.isValid(reportId)) {
       report = await Report.findById(reportId).populate({
         path: 'patient',
         populate: { path: 'refDoctor' }

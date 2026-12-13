@@ -10,9 +10,9 @@ dotenv.config();
 
 const app = express();
 
-// Increase body size limit to 10mb for JSON and URL-encoded payloads
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ limit: '10mb', extended: true }));
+// Increase body size limit to 25mb for JSON and URL-encoded payloads (e.g. PDF with images)
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ limit: '25mb', extended: true }));
 
 // Middleware
 app.use(cors());
