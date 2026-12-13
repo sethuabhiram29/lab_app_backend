@@ -8,8 +8,15 @@ const Patient = require('../models/Patient');
 // @route   GET api/whatsapp/status
 // @desc    Get WhatsApp connection status and pairing QR code if available
 // @access  Public
-router.get('/status', (req, res) => {
+router.get('/status', async (req, res) => {
   try {
+    // If the server just woke up and is still initializing, wait briefly so we return an accurate state
+    if (whatsappService.status === 'initializing' && whatsappService.initPromise) {
+      await Promise.race([
+        whatsappService.waitForReadyState(2000),
+        new Promise(r => setTimeout(r, 2000))
+      ]);
+    }
     const status = whatsappService.getStatus();
     res.json(status);
   } catch (err) {
@@ -134,8 +141,8 @@ router.post('/disconnect', auth, async (req, res) => {
 // @access  Private
 router.post('/reconnect', auth, async (req, res) => {
   try {
-    await whatsappService.init();
-    res.json({ message: 'WhatsApp reconnected / refreshed', status: whatsappService.getStatus() });
+    const status = await whatsappService.reconnect();
+    res.json({ message: 'WhatsApp reconnected / refreshed', status, ...status });
   } catch (err) {
     console.error('Error reconnecting WhatsApp:', err);
     res.status(500).json({ message: 'Failed to reconnect WhatsApp', error: err.message });

@@ -1,13 +1,3 @@
-const { 
-  default: makeWASocket, 
-  useMultiFileAuthState, 
-  DisconnectReason, 
-  Browsers, 
-  fetchLatestBaileysVersion,
-  makeCacheableSignalKeyStore,
-  proto,
-  jidNormalizedUser
-} = require('@whiskeysockets/baileys');
 const NodeCache = require('node-cache');
 const qrcode = require('qrcode');
 const pino = require('pino');
@@ -22,161 +12,363 @@ const AUTH_DIR = path.join(__dirname, '..', 'whatsapp-auth');
 // Message retry counter cache outside socket to persist across reconnects
 const msgRetryCounterCache = new NodeCache({ stdTTL: 86400, useClones: false });
 
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 class WhatsAppService {
   constructor() {
     this.sock = null;
-    this.status = 'disconnected'; // 'disconnected' | 'connecting' | 'qr_ready' | 'connected'
+    this.status = 'initializing'; // 'initializing' | 'connecting' | 'qr_ready' | 'connected' | 'disconnected'
     this.currentQR = null;
     this.connectedPhone = null;
     this.pushName = null;
-    this.syncTimeout = null;
-    this.isInitializing = false;
-    // In-memory message store for instant retry responses
+    this.hasSavedSession = false;
+    this.lastError = null;
+
+    this.socketEpoch = 0;
+    this.authEpoch = 0;
+    this.reconnectTimer = null;
+    this.initPromise = null;
+    this._baileysPromise = null;
+
+    // In-memory message store for instant E2EE retry responses
     this.messageStore = new NodeCache({ stdTTL: 604800, maxKeys: 1000, useClones: false });
-    // Signal keystore cache that can be explicitly cleared for specific contacts
-    this.signalCache = new NodeCache({ stdTTL: 300, useClones: false });
   }
 
-  // Ensure local auth directory exists
-  ensureAuthDir() {
-    if (!fs.existsSync(AUTH_DIR)) {
-      fs.mkdirSync(AUTH_DIR, { recursive: true });
+  async getBaileys() {
+    if (!this._baileysPromise) {
+      this._baileysPromise = import('@whiskeysockets/baileys');
+    }
+    return this._baileysPromise;
+  }
+
+  // Wait until MongoDB Atlas connection is ready before loading auth credentials
+  async waitForMongo(timeoutMs = 25000) {
+    if (mongoose.connection.readyState === 1) return true;
+    const start = Date.now();
+    while (mongoose.connection.readyState !== 1) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error('Timed out waiting for MongoDB connection before initializing WhatsApp.');
+      }
+      await delay(250);
+    }
+    return true;
+  }
+
+  clearTimers() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
   }
 
-  // Restore auth files from MongoDB if local directory is empty (e.g. after Render restart)
-  async restoreAuthFromMongo() {
-    try {
-      if (mongoose.connection.readyState !== 1) {
-        console.log('[WhatsApp] MongoDB not ready yet; skipping auth restore.');
-        return;
-      }
-      this.ensureAuthDir();
-      const files = fs.readdirSync(AUTH_DIR);
-      if (files.length === 0) {
-        console.log('[WhatsApp] Local auth dir empty. Restoring session from MongoDB Atlas...');
-        const storedSessions = await WhatsAppSession.find({});
-        for (const item of storedSessions) {
-          const filePath = path.join(AUTH_DIR, item.key);
-          fs.writeFileSync(filePath, item.data, 'utf-8');
-        }
-        if (storedSessions.length > 0) {
-          console.log(`[WhatsApp] Restored ${storedSessions.length} auth files from MongoDB.`);
-        }
-      }
-    } catch (err) {
-      console.error('[WhatsApp] Error restoring auth from MongoDB:', err.message);
-    }
-  }
-
-  // Persist current auth files to MongoDB and prune deleted ones
-  async syncAuthToMongo() {
-    if (this.syncTimeout) clearTimeout(this.syncTimeout);
-    this.syncTimeout = setTimeout(async () => {
+  cleanupSocket() {
+    this.socketEpoch++;
+    if (this.sock) {
+      const oldSock = this.sock;
+      this.sock = null;
       try {
-        if (mongoose.connection.readyState !== 1 || !fs.existsSync(AUTH_DIR)) return;
-        const files = fs.readdirSync(AUTH_DIR);
-        const diskFileSet = new Set(files);
+        oldSock.ev.removeAllListeners();
+      } catch (e) {}
+      try {
+        if (oldSock.ws && typeof oldSock.ws.close === 'function') {
+          oldSock.ws.close();
+        }
+      } catch (e) {}
+      try {
+        oldSock.end(undefined);
+      } catch (e) {}
+    }
+  }
 
-        // 1. Upsert files on disk to MongoDB
-        for (const file of files) {
-          const filePath = path.join(AUTH_DIR, file);
-          if (fs.statSync(filePath).isFile()) {
-            const data = fs.readFileSync(filePath, 'utf-8');
-            await WhatsAppSession.findOneAndUpdate(
-              { key: file },
-              { key: file, data, updatedAt: new Date() },
-              { upsert: true }
-            );
+  scheduleReconnect(delayMs = 3000) {
+    this.clearTimers();
+    const scheduledEpoch = this.socketEpoch;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (scheduledEpoch !== this.socketEpoch) return;
+      this.init(true).catch((err) => {
+        console.error('[WhatsApp] Scheduled reconnect error:', err.message);
+      });
+    }, delayMs);
+  }
+
+  // Direct, atomic MongoDB-backed auth state (eliminates Render ephemeral disk races)
+  async useMongoAuthState(baileys, epoch) {
+    const { BufferJSON, initAuthCreds, proto } = baileys;
+    const docs = await WhatsAppSession.find({}).lean();
+    const memStore = new Map();
+    for (const doc of docs) {
+      // Only load modern atomic keys ('creds.json' and 'k|...')
+      if (doc.key === 'creds.json' || doc.key.startsWith('k|')) {
+        memStore.set(doc.key, doc.data);
+      }
+    }
+
+    let creds;
+    const rawCreds = memStore.get('creds.json');
+    if (rawCreds) {
+      try {
+        creds = JSON.parse(rawCreds, BufferJSON.reviver);
+      } catch (e) {
+        console.warn('[WhatsApp] Stored creds.json was unreadable, starting fresh creds.');
+        creds = initAuthCreds();
+      }
+    } else {
+      creds = initAuthCreds();
+    }
+
+    let writeQueue = Promise.resolve();
+    const enqueueWrite = (fn) => {
+      writeQueue = writeQueue
+        .then(async () => {
+          if (epoch !== this.authEpoch) return;
+          await fn();
+        })
+        .catch((err) => {
+          console.error('[WhatsApp] Auth write error:', err.message);
+        });
+      return writeQueue;
+    };
+
+    const keyName = (type, id) => `k|${type}|${id}`;
+
+    const saveCreds = async () => {
+      if (epoch !== this.authEpoch) return;
+      const serialized = JSON.stringify(creds, BufferJSON.replacer);
+      memStore.set('creds.json', serialized);
+      return enqueueWrite(async () => {
+        if (epoch !== this.authEpoch) return;
+        await WhatsAppSession.findOneAndUpdate(
+          { key: 'creds.json' },
+          { key: 'creds.json', data: serialized, updatedAt: new Date() },
+          { upsert: true }
+        );
+      });
+    };
+
+    const parseKeyValue = (type, raw) => {
+      if (!raw) return null;
+      let value = JSON.parse(raw, BufferJSON.reviver);
+      if (type === 'app-state-sync-key' && value) {
+        value = proto.Message.AppStateSyncKeyData.fromObject(value);
+      }
+      return value;
+    };
+
+    const keys = {
+      get: async (type, ids) => {
+        const data = {};
+        for (const id of ids) {
+          const raw = memStore.get(keyName(type, id));
+          const value = parseKeyValue(type, raw);
+          if (value !== null && value !== undefined) {
+            data[id] = value;
           }
         }
-
-        // 2. Remove keys from MongoDB that are no longer on disk (e.g. consumed pre-keys or cleared sessions)
-        await WhatsAppSession.deleteMany({ key: { $nin: Array.from(diskFileSet) } });
-
-        console.log(`[WhatsApp] Synced ${files.length} auth files to MongoDB Atlas.`);
-      } catch (err) {
-        console.error('[WhatsApp] Error syncing auth to MongoDB:', err.message);
+        return data;
+      },
+      set: async (data) => {
+        if (epoch !== this.authEpoch) return;
+        const ops = [];
+        for (const category in data) {
+          const entries = data[category];
+          for (const id in entries) {
+            const value = entries[id];
+            const k = keyName(category, id);
+            if (value !== null && value !== undefined) {
+              const serialized = JSON.stringify(value, BufferJSON.replacer);
+              memStore.set(k, serialized);
+              ops.push({
+                updateOne: {
+                  filter: { key: k },
+                  update: { $set: { key: k, data: serialized, updatedAt: new Date() } },
+                  upsert: true
+                }
+              });
+            } else {
+              memStore.delete(k);
+              ops.push({
+                deleteOne: { filter: { key: k } }
+              });
+            }
+          }
+        }
+        if (ops.length > 0) {
+          await enqueueWrite(async () => {
+            if (epoch !== this.authEpoch) return;
+            await WhatsAppSession.bulkWrite(ops, { ordered: false });
+          });
+        }
+      },
+      clear: async () => {
+        if (epoch !== this.authEpoch) return;
+        for (const k of Array.from(memStore.keys())) {
+          if (k.startsWith('k|')) memStore.delete(k);
+        }
+        await enqueueWrite(async () => {
+          if (epoch !== this.authEpoch) return;
+          await WhatsAppSession.deleteMany({ key: { $regex: /^k\|/ } });
+        });
+      },
+      list: async function* (type) {
+        const prefix = `k|${type}|`;
+        for (const [k, raw] of memStore.entries()) {
+          if (k.startsWith(prefix)) {
+            const id = k.slice(prefix.length);
+            const value = parseKeyValue(type, raw);
+            if (value !== null && value !== undefined) {
+              yield [id, value];
+            }
+          }
+        }
+      },
+      listIds: async function* (type) {
+        const prefix = `k|${type}|`;
+        for (const k of memStore.keys()) {
+          if (k.startsWith(prefix)) {
+            yield k.slice(prefix.length);
+          }
+        }
       }
-    }, 1200);
+    };
+
+    return {
+      state: { creds, keys },
+      saveCreds,
+      hasSession: Boolean(creds?.me?.id)
+    };
   }
 
-  // Initialize or re-initialize Baileys connection
-  async init() {
-    if (this.isInitializing) return;
-    this.isInitializing = true;
+  // Initialize or re-initialize Baileys connection (serialized, single active socket)
+  async init(force = false) {
+    if (this.initPromise && !force) {
+      return this.initPromise;
+    }
+    if (this.initPromise && force) {
+      try {
+        await this.initPromise;
+      } catch (e) {}
+    }
+
+    this.initPromise = this._doInit();
+    try {
+      return await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  async _doInit() {
+    this.clearTimers();
+    this.cleanupSocket();
+
+    const myEpoch = this.socketEpoch;
+    const myAuthEpoch = this.authEpoch;
 
     try {
-      this.status = 'connecting';
-      await this.restoreAuthFromMongo();
-      this.ensureAuthDir();
+      this.status = 'initializing';
+      this.currentQR = null;
+      await this.waitForMongo(25000);
+      if (myEpoch !== this.socketEpoch || myAuthEpoch !== this.authEpoch) return;
 
-      const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-      const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1043857760] }));
+      // Remove any leftover disk folder from older implementation
+      if (fs.existsSync(AUTH_DIR)) {
+        try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {}
+      }
+
+      const baileys = await this.getBaileys();
+      const {
+        default: makeWASocket,
+        DisconnectReason,
+        Browsers,
+        fetchLatestBaileysVersion,
+        makeCacheableSignalKeyStore,
+        proto
+      } = baileys;
+
+      const { state, saveCreds, hasSession } = await this.useMongoAuthState(baileys, myAuthEpoch);
+      if (myEpoch !== this.socketEpoch || myAuthEpoch !== this.authEpoch) return;
+
+      this.hasSavedSession = hasSession;
+      this.status = 'connecting';
+
+      const { version } = await fetchLatestBaileysVersion().catch(() => ({
+        version: [2, 3000, 1058448691]
+      }));
+      if (myEpoch !== this.socketEpoch || myAuthEpoch !== this.authEpoch) return;
+
       const logger = pino({ level: 'silent' });
 
-      // Automatically sync auth to Mongo whenever keys are added or updated
-      const originalKeysSet = state.keys.set;
-      state.keys.set = async (data) => {
-        await originalKeysSet(data);
-        this.syncAuthToMongo();
-      };
-
-      this.sock = makeWASocket({
+      const sock = makeWASocket({
         version,
         logger,
-        printQRInTerminal: false,
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, logger, this.signalCache)
+          keys: makeCacheableSignalKeyStore(state.keys, logger)
         },
         msgRetryCounterCache,
-        // Crucial handler: Fulfills WhatsApp's retry requests so messages decrypt on phones
+        // Fulfills WhatsApp E2EE retry receipts using memory + MongoDB Atlas protobuf store
         getMessage: async (key) => {
           if (key?.id) {
-            // 1. Try memory cache
             const memMsg = this.messageStore.get(key.id);
             if (memMsg) {
-              console.log(`[WhatsApp] getMessage: Serving message ${key.id} from in-memory cache.`);
               return memMsg;
             }
-
-            // 2. Try MongoDB Atlas store
             try {
               const stored = await WhatsAppMessage.findOne({ messageId: key.id });
               if (stored && stored.messageBase64) {
                 const decoded = proto.Message.decode(Buffer.from(stored.messageBase64, 'base64'));
                 this.messageStore.set(key.id, decoded);
-                console.log(`[WhatsApp] getMessage: Restored message ${key.id} from MongoDB Atlas.`);
                 return decoded;
               }
             } catch (dbErr) {
               console.error(`[WhatsApp] Error retrieving message ${key.id} from MongoDB:`, dbErr.message);
             }
           }
-          console.warn(`[WhatsApp] getMessage: Message not found for key:`, key);
           return undefined;
         },
-        browser: Browsers.macOS('Desktop'),
+        browser: Browsers.macOS('Chrome'),
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
+        enableAutoSessionRecreation: true,
+        enableRecentMessageCache: true,
+        markOnlineOnConnect: true,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000
       });
 
-      // Save credentials event
-      this.sock.ev.on('creds.update', async () => {
+      if (myEpoch !== this.socketEpoch) {
+        try { sock.end(undefined); } catch (e) {}
+        return;
+      }
+      this.sock = sock;
+
+      // Save credentials event (baileys internal listener mutates state.creds first)
+      sock.ev.on('creds.update', async (update) => {
+        if (myEpoch !== this.socketEpoch || myAuthEpoch !== this.authEpoch) return;
+        if (update && typeof update === 'object' && update !== state.creds) {
+          Object.assign(state.creds, update);
+        }
         await saveCreds();
-        this.syncAuthToMongo();
+        if (state.creds?.me?.id) {
+          this.hasSavedSession = true;
+        }
       });
 
-      // Connection update event
-      this.sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
+      // Connection lifecycle event
+      sock.ev.on('connection.update', async (update) => {
+        if (myEpoch !== this.socketEpoch) return;
+        const { connection, lastDisconnect, qr, isNewLogin } = update;
+
+        if (isNewLogin) {
+          // Pairing just succeeded; hide QR while socket restarts cleanly
+          this.currentQR = null;
+          this.status = 'connecting';
+        }
 
         if (qr) {
           try {
-            this.currentQR = await qrcode.toDataURL(qr, {
+            const qrUrl = await qrcode.toDataURL(qr, {
               margin: 2,
               scale: 8,
               color: {
@@ -184,7 +376,12 @@ class WhatsAppService {
                 light: '#FFFFFF'
               }
             });
+            if (myEpoch !== this.socketEpoch) return;
+            this.currentQR = qrUrl;
             this.status = 'qr_ready';
+            this.connectedPhone = null;
+            this.pushName = null;
+            this.lastError = null;
             console.log('[WhatsApp] Active QR code generated and ready for pairing.');
           } catch (qrErr) {
             console.error('[WhatsApp] Error generating QR data URL:', qrErr);
@@ -192,49 +389,75 @@ class WhatsAppService {
         }
 
         if (connection === 'close') {
+          if (myEpoch !== this.socketEpoch) return;
           const statusCode = lastDisconnect?.error?.output?.statusCode;
-          const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-          console.log(`[WhatsApp] Connection closed (status: ${statusCode}, reconnect: ${shouldReconnect})`);
+          const errMessage = lastDisconnect?.error?.message || '';
+          console.log(`[WhatsApp] Connection closed (status: ${statusCode}, reason: ${errMessage})`);
 
-          if (statusCode === DisconnectReason.loggedOut) {
+          if (
+            statusCode === DisconnectReason.loggedOut ||
+            statusCode === DisconnectReason.forbidden ||
+            statusCode === DisconnectReason.multideviceMismatch ||
+            statusCode === 401
+          ) {
+            console.log('[WhatsApp] Session logged out or rejected. Clearing auth and generating fresh QR...');
             this.status = 'disconnected';
             this.currentQR = null;
             this.connectedPhone = null;
             this.pushName = null;
+            this.hasSavedSession = false;
+            this.lastError = 'WhatsApp account was unlinked. Please scan the new QR code.';
             await this.clearAuth();
-            setTimeout(() => {
-              this.isInitializing = false;
-              this.init();
-            }, 3000);
+            if (myEpoch === this.socketEpoch) {
+              this.scheduleReconnect(800);
+            }
+          } else if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
+            // Another instance (e.g., newer Render deploy container) took over the session
+            console.warn('[WhatsApp] Connection replaced (440) by another instance. Staying idle to prevent conflict loop.');
+            this.cleanupSocket();
+            this.status = 'disconnected';
+            this.currentQR = null;
+            this.connectedPhone = null;
+            this.pushName = null;
+            this.lastError = 'Session was opened in another server instance. Click Reconnect to resume here.';
+          } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+            console.log('[WhatsApp] Stream restart required (515). Reconnecting immediately...');
+            this.status = 'connecting';
+            this.currentQR = null;
+            this.lastError = null;
+            this.scheduleReconnect(250);
           } else {
             this.status = 'connecting';
-            setTimeout(() => {
-              this.isInitializing = false;
-              this.init();
-            }, 5000);
+            this.currentQR = null;
+            this.scheduleReconnect(3000);
           }
         } else if (connection === 'open') {
+          if (myEpoch !== this.socketEpoch) return;
           this.status = 'connected';
           this.currentQR = null;
+          this.lastError = null;
+          this.hasSavedSession = true;
 
-          const rawId = this.sock.user?.id || '';
+          const rawId = sock.user?.id || state.creds?.me?.id || '';
           this.connectedPhone = rawId.split(':')[0] || rawId.split('@')[0];
-          this.pushName = this.sock.user?.name || this.sock.user?.verifiedName || 'Sri Sai Durga Diagnostics';
+          this.pushName = sock.user?.name || sock.user?.verifiedName || state.creds?.me?.name || 'Sri Sai Durga Diagnostics';
 
+          await saveCreds();
           console.log(`[WhatsApp] Successfully connected! Phone: ${this.connectedPhone}, Name: ${this.pushName}`);
-          this.syncAuthToMongo();
         }
       });
     } catch (err) {
       console.error('[WhatsApp] Initialization error:', err);
-      this.status = 'disconnected';
-    } finally {
-      this.isInitializing = false;
+      if (myEpoch === this.socketEpoch) {
+        this.status = 'disconnected';
+        this.lastError = err.message;
+      }
     }
   }
 
-  // Clear local and MongoDB auth storage
+  // Clear local and MongoDB auth storage atomically (prevents old session resurrection)
   async clearAuth() {
+    this.authEpoch++;
     try {
       if (fs.existsSync(AUTH_DIR)) {
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
@@ -244,40 +467,89 @@ class WhatsAppService {
         await WhatsAppMessage.deleteMany({});
       }
       this.messageStore.flushAll();
-      if (this.signalCache) this.signalCache.flushAll();
-      console.log('[WhatsApp] Auth files, sessions, and message caches wiped.');
+      this.hasSavedSession = false;
+      this.connectedPhone = null;
+      this.pushName = null;
+      this.currentQR = null;
+      console.log('[WhatsApp] Auth sessions and message caches wiped atomically.');
     } catch (err) {
       console.error('[WhatsApp] Error clearing auth:', err.message);
     }
   }
 
-  // Disconnect & unpair device
-  async disconnect() {
-    try {
-      if (this.sock) {
-        try {
-          await this.sock.logout();
-        } catch (e) {
-          this.sock.end(new Error('Manual disconnect'));
-        }
+  // Wait briefly for QR code or connected state after disconnect/reconnect
+  async waitForReadyState(timeoutMs = 5000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (this.status === 'connected' || (this.status === 'qr_ready' && this.currentQR)) {
+        return;
       }
-    } catch (err) {
-      console.error('[WhatsApp] Error logging out socket:', err.message);
+      await delay(200);
     }
-    await this.clearAuth();
-    this.status = 'disconnected';
-    this.currentQR = null;
-    this.connectedPhone = null;
-    this.pushName = null;
-
-    setTimeout(() => {
-      this.init();
-    }, 2000);
-    return { success: true, message: 'WhatsApp unlinked successfully. Ready to scan new QR.' };
   }
 
-  // Normalize phone number to Baileys format: `${clean}@s.whatsapp.net`
-  normalizeJid(phone) {
+  // Wait for active connection when sending a report during a wake-up/reconnect
+  async waitUntilConnected(timeoutMs = 15000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (this.status === 'connected' && this.sock) return true;
+      if (this.status === 'qr_ready') return false;
+      await delay(250);
+    }
+    return this.status === 'connected' && Boolean(this.sock);
+  }
+
+  // Disconnect & unpair device cleanly, then generate a fresh QR
+  async disconnect() {
+    this.clearTimers();
+    const oldSock = this.sock;
+    this.socketEpoch++;
+    this.sock = null;
+
+    if (oldSock) {
+      try { oldSock.ev.removeAllListeners(); } catch (e) {}
+      try {
+        await Promise.race([
+          oldSock.logout(),
+          delay(2500)
+        ]);
+      } catch (e) {
+        try { oldSock.end(undefined); } catch (e2) {}
+      }
+    }
+
+    await this.clearAuth();
+    this.status = 'connecting';
+    this.lastError = null;
+
+    // Start fresh socket & wait briefly so QR is ready immediately
+    this.init(true).catch((err) => {
+      console.error('[WhatsApp] Post-disconnect init error:', err.message);
+    });
+    await this.waitForReadyState(5000);
+
+    return {
+      success: true,
+      message: 'WhatsApp unlinked successfully. Scan the new QR code to pair.',
+      ...this.getStatus()
+    };
+  }
+
+  // Refresh QR / Reconnect session
+  async reconnect() {
+    if (this.status === 'connected' && this.sock) {
+      return this.getStatus();
+    }
+    this.lastError = null;
+    this.init(true).catch((err) => {
+      console.error('[WhatsApp] Reconnect init error:', err.message);
+    });
+    await this.waitForReadyState(5000);
+    return this.getStatus();
+  }
+
+  // Normalize phone number to Baileys JID
+  async normalizeJid(phone) {
     if (!phone) throw new Error('Phone number is required');
     let clean = String(phone).replace(/\D/g, '');
     if (clean.startsWith('0')) {
@@ -290,78 +562,45 @@ class WhatsAppService {
     if (clean.length < 10 || clean.length > 15) {
       throw new Error(`Invalid phone number: ${phone}. Please enter a valid mobile number.`);
     }
+    const { jidNormalizedUser } = await this.getBaileys();
     return jidNormalizedUser(`${clean}@s.whatsapp.net`);
-  }
-
-  // Purge any stale session files for a recipient so WhatsApp negotiates a fresh prekey bundle
-  async resetRecipientSession(phone) {
-    try {
-      const clean = String(phone).replace(/\D/g, '');
-      const user = clean.length === 10 ? '91' + clean : clean;
-
-      // 1. Remove local session files for this recipient on disk
-      if (fs.existsSync(AUTH_DIR)) {
-        const files = fs.readdirSync(AUTH_DIR);
-        for (const file of files) {
-          if (file.startsWith('session-') && file.includes(user)) {
-            try {
-              fs.unlinkSync(path.join(AUTH_DIR, file));
-              console.log(`[WhatsApp] Removed stale session file for recipient ${user}: ${file}`);
-            } catch (e) {}
-          }
-        }
-      }
-
-      // 2. Remove session keys for this recipient from MongoDB Atlas
-      if (mongoose.connection.readyState === 1) {
-        const regex = new RegExp(`^session-.*${user}`);
-        await WhatsAppSession.deleteMany({ key: regex });
-      }
-
-      // 3. Clear Baileys signal cache so it doesn't return stale session from memory
-      if (this.signalCache) {
-        this.signalCache.flushAll();
-      }
-    } catch (err) {
-      console.warn('[WhatsApp] Error resetting recipient session:', err.message);
-    }
   }
 
   // Send PDF document to a recipient
   async sendPdfDocument(phone, pdfBufferOrBase64, fileName = 'Report.pdf', caption = '') {
+    // If waking up or reconnecting, wait smoothly instead of prematurely failing
     if (this.status !== 'connected' || !this.sock) {
-      throw new Error('WhatsApp is not connected. Please scan the QR code to link your WhatsApp account.');
+      if (this.status === 'disconnected' && this.hasSavedSession) {
+        this.init(true).catch(() => {});
+      }
+      if (this.initPromise) {
+        try { await this.initPromise; } catch (e) {}
+      }
+      const ready = await this.waitUntilConnected(15000);
+      if (!ready || this.status !== 'connected' || !this.sock) {
+        throw new Error('WhatsApp is not linked or still connecting. Please scan the QR code or wait a moment.');
+      }
     }
 
-    let jid = this.normalizeJid(phone);
+    const { proto, jidNormalizedUser } = await this.getBaileys();
+    let jid = await this.normalizeJid(phone);
 
-    // Verify on WhatsApp: strictly resolve canonical @s.whatsapp.net user JID (avoid raw @lid)
+    // Verify number exists on WhatsApp & populate USync/LID info
     try {
       const existsResult = await this.sock.onWhatsApp(jid);
-      if (Array.isArray(existsResult) && existsResult.length > 0) {
-        const target = existsResult[0];
-        if (target && target.exists && target.jid && target.jid.endsWith('@s.whatsapp.net')) {
-          jid = jidNormalizedUser(target.jid);
+      if (Array.isArray(existsResult)) {
+        if (existsResult.length === 0 || !existsResult[0]?.exists) {
+          throw new Error(`The mobile number ${phone} is not registered on WhatsApp.`);
+        }
+        if (existsResult[0].jid) {
+          jid = jidNormalizedUser(existsResult[0].jid);
         }
       }
     } catch (verifyErr) {
+      if (verifyErr.message.includes('not registered on WhatsApp')) {
+        throw verifyErr;
+      }
       console.warn('[WhatsApp] onWhatsApp verification check warning:', verifyErr.message);
-    }
-
-    // Always reset recipient's session before dispatching
-    // This forces Baileys to query WhatsApp servers for a fresh PreKey bundle
-    // preventing the second/subsequent message "Waiting for this message" lock-up
-    await this.resetRecipientSession(phone);
-
-    // Warm up the chat presence so WhatsApp's routing servers synchronize with the recipient
-    try {
-      await this.sock.presenceSubscribe(jid);
-      await new Promise(r => setTimeout(r, 400));
-      await this.sock.sendPresenceUpdate('composing', jid);
-      await new Promise(r => setTimeout(r, 600));
-      await this.sock.sendPresenceUpdate('paused', jid);
-    } catch (pErr) {
-      // non-fatal
     }
 
     let pdfBuffer;
@@ -383,18 +622,34 @@ class WhatsAppService {
 
     console.log(`[WhatsApp] Sending PDF (${(pdfBuffer.length / 1024).toFixed(1)} KB) to ${jid}...`);
 
-    const result = await this.sock.sendMessage(jid, {
+    const payload = {
       document: pdfBuffer,
       mimetype: 'application/pdf',
       fileName: finalFileName,
       caption: caption || 'Your medical test report from Sri Sai Durga Diagnostics.'
-    });
+    };
 
-    // 1. Cache message in memory for immediate retry requests
+    let result;
+    try {
+      result = await this.sock.sendMessage(jid, payload);
+    } catch (sendErr) {
+      // Retry once if connection briefly dropped mid-send
+      const msg = sendErr?.message || '';
+      if (msg.includes('Connection Closed') || msg.includes('Timed Out') || msg.includes('not open')) {
+        console.warn('[WhatsApp] Socket dropped mid-send, waiting for reconnect to retry...');
+        const reconnected = await this.waitUntilConnected(10000);
+        if (!reconnected || !this.sock) {
+          throw sendErr;
+        }
+        result = await this.sock.sendMessage(jid, payload);
+      } else {
+        throw sendErr;
+      }
+    }
+
+    // Store outbound message in memory + MongoDB Atlas for E2EE retries
     if (result?.key?.id && result?.message) {
       this.messageStore.set(result.key.id, result.message);
-
-      // 2. Persist binary protobuf message in MongoDB Atlas (survives Render restarts)
       try {
         const rawBytes = proto.Message.encode(result.message).finish();
         await WhatsAppMessage.findOneAndUpdate(
@@ -407,13 +662,10 @@ class WhatsAppService {
           },
           { upsert: true }
         );
-        console.log(`[WhatsApp] Persisted message ${result.key.id} in MongoDB for E2EE retries.`);
       } catch (dbErr) {
         console.error('[WhatsApp] Failed to persist message in MongoDB:', dbErr.message);
       }
     }
-
-    this.syncAuthToMongo();
 
     console.log(`[WhatsApp] PDF sent successfully! Message ID: ${result?.key?.id}`);
     return {
@@ -429,9 +681,11 @@ class WhatsAppService {
     return {
       status: this.status,
       connected: this.status === 'connected',
+      hasSession: this.hasSavedSession,
       phone: this.connectedPhone,
       pushName: this.pushName,
-      qr: this.currentQR
+      qr: this.currentQR,
+      lastError: this.lastError
     };
   }
 }

@@ -33,8 +33,8 @@ const connectDB = async () => {
       retryWrites: true
     });
     console.log('Connected to MongoDB');
-    // Restore session if needed
-    whatsappService.restoreAuthFromMongo().catch(err => console.error('[WhatsApp] Auth restore error:', err.message));
+    // Initialize WhatsApp Baileys service ONLY after MongoDB is connected so auth state loads atomically
+    whatsappService.init().catch(err => console.error('[WhatsApp] Startup error:', err.message));
   } catch (err) {
     console.error('MongoDB connection error:', err.message);
     console.log('Please install MongoDB or set MONGODB_URI environment variable');
@@ -42,11 +42,8 @@ const connectDB = async () => {
   }
 };
 
-// Connect to MongoDB
+// Connect to MongoDB (which triggers WhatsApp initialization once ready)
 connectDB();
-
-// Initialize WhatsApp Baileys service concurrently on startup
-whatsappService.init().catch(err => console.error('[WhatsApp] Startup error:', err.message));
 
 // Initialize PIN settings
 require('./scripts/init-pin-settings');
